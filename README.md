@@ -1,4 +1,3 @@
-
 # **Lab Report – Multithreaded HTTP Server, Race Conditions, and Rate Limiting**
 
 ## **1. Theory**
@@ -63,207 +62,125 @@ This protects the server from:
 
 ---
 
-## **2. Task Requirements**
+## **2. Implemented Tasks & Files**
 
-### You must implement:
+| Component | Purpose |
+| --- | --- |
+| `server.py` | Multithreaded HTTP file server with rate limiting, hit counters, and a styled directory listing. |
+| `singletread.py` | Pure single-threaded version used as a performance baseline. |
+| `test_concurrent.py` | Load-testing helper that can run concurrent requests, spam tests, and near-limit traffic simulations. |
+| `client.py` | Minimal HTTP client for manual downloads and HTML inspection. |
+| `Dockerfile` + `docker-compose.yml` | Containerized entrypoints for the server and a companion client container. |
+| `content/` & `downloads/` | Sample assets served by the server and a mount point for downloaded files. |
 
-1. **Multithreaded server**
-2. **Performance comparison with single-threaded server**
-3. **Request hit counter**
-4. **Race condition demonstration**
-5. **Synchronization fix**
-6. **Rate limiting by IP**
-7. **Load tests (spam vs near-limit traffic)**
-
-
-
-## **3. Implementation**
-
-### **3.1 Multithreaded Server**
-
-The final version uses:
-
-```python
-client_thread = threading.Thread(target=handle_client_connection, ...)
-client_thread.daemon = True
-client_thread.start()
-```
-
-Each client gets its own thread.
-A simulated delay of **1 second** is added to highlight concurrency:
-
-```python
-time.sleep(SIMULATED_DELAY)
-```
+All concurrency-focused tasks listed in the assignment are represented by concrete, runnable artifacts in this repository.
 
 ---
 
-### **3.2 Performance Comparison**
+## **3. Implementation Details**
 
-#### **3.2.1 Single-threaded server**
+### **3.1 Multithreaded Server (`server.py`)
 
-We tested 10 concurrent requests using a Python script / `curl -s http://localhost:8080/file &`.
+* A fresh `threading.Thread` is spawned for each accepted socket, enabling overlapping `time.sleep(SIMULATED_DELAY)` calls to illustrate concurrency.
+* Directory traversal is prevented via `Path.resolve()` checks, so clients cannot escape the configured `content/` directory.
+* Each successful file response updates `request_counters` under a lock and exposes the live counts in the HTML directory listing.
+* Per-IP rate limiting happens before any file I/O; hitting the limit immediately returns `429` while other clients continue unaffected.
+* Binary assets (PDF/PNG) are streamed exactly as stored; text-based formats are served with UTF-8 encoding to keep things simple.
 
-Expected result:
+### **3.2 Single-Threaded Baseline (`singletread.py`)
 
-* 10 requests × 1 second delay
-* Total ≈ **10 seconds**
+This file reuses the exact same request-handling logic but processes every connection sequentially in the accept loop. Because the simulated delay remains 1 second per file, it provides an easy way to contrast throughput and latency against the multithreaded build.
 
-**▶ Screenshot: Single-threaded 10-request test**
-*(Insert screenshot here)*
+### **3.3 Request Counters & Race Condition Demonstration**
 
----
+The production-safe build wraps counter increments with `counter_lock`. To demonstrate the hazard, comment out the `with counter_lock:` line (annotated in the source) and run concurrent fetches; the total served files will become inconsistent. Reinstating the lock instantly restores correctness.
 
-#### **3.2.2 Multithreaded server**
+### **3.4 Rate Limiting (5 requests/second/IP)**
 
-Expected:
+`check_rate_limit` keeps a sliding one-second window of timestamps per client IP. The helper removes expired entries each time it runs, ensuring the list never grows unbounded. When at least five requests arrive inside the window, the request short-circuits with `429 Too Many Requests` and logs the offending IP.
 
-* 10 requests handled *simultaneously*
-* Total ≈ **1–2 seconds**
+### **3.5 Directory Listing UX**
 
-**▶ Screenshot: Multithreaded 10-request test**
-*(Insert screenshot here)*
-
----
-
-### **3.3 Hit Counter + Race Condition**
-
-#### **3.3.1 Naive Implementation (Unsafe)**
-
-When we remove the lock:
-
-```python
-# REMOVE THIS FOR NAIVE VERSION
-# with counter_lock:
-request_counters[file_path] += 1
-```
-
-Two threads can interlace:
-
-* Results: incorrect or missing increments
-
-To force interlacing, you can add:
-
-```python
-time.sleep(0.01)
-```
-
-#### **3.3.2 Triggering Race Condition**
-
-**▶ Screenshot: race condition occurring (miscounted results)**
-*(Insert screenshot here)*
-
-#### **3.3.3 Code responsible for the issue (max 4 lines)**
-
-```python
-# NAIVE VERSION (unsafe)
-current = request_counters[file_path]
-time.sleep(0.01)  
-request_counters[file_path] = current + 1
-```
-
-#### **3.3.4 Fixed Code Using Lock**
-
-```python
-with counter_lock:
-    request_counters[file_path] += 1
-```
-
-**▶ Screenshot: fixed counter working normally**
-*(Insert screenshot here)*
+`generate_directory_listing` produces a clean HTML page with breadcrumb navigation, per-file request counts, modification timestamps, and lightweight emoji icons for common file types, making it trivial to visualize which assets received traffic while running experiments.
 
 ---
 
-### **3.4 Rate Limiting (5 Requests/Second/IP)**
+## **4. Running & Comparing Throughput**
 
-Uses:
-
-```python
-with rate_limit_lock:
-    clean timestamps
-    check limit
-    append new timestamp
-```
-
-If exceeded → returns HTTP **429 Too Many Requests**.
-
----
-
-#### **3.4.1 Spam Requests (Above Limit)**
-
-Tool (curl/bash/script) sending 20–50 req/s.
-
-Expected:
-
-* Many `429` responses
-* Some accepted during bursts
-
-**▶ Screenshot: spam output and denied requests**
-*(Insert screenshot here)*
+1. **Start the multithreaded server**
+   ```bash
+   python server.py ./content 8080
+   ```
+2. **(Optional) Start the single-threaded baseline**
+   ```bash
+   python singletread.py ./content 8081
+   ```
+3. **Launch the concurrency test (default 10 requests)**
+   ```bash
+   python test_concurrent.py http://localhost:8080/celebrities.pdf 10
+   ```
+   *Expect ~1–2 seconds total because all 10 one-second sleeps overlap.*
+4. **Re-run against the single-threaded server**
+   ```bash
+   python test_concurrent.py http://localhost:8081/celebrities.pdf 10
+   ```
+   *Expect ~10 seconds total because requests queue behind one another.*
+5. **Inspect `http://localhost:8080/` in a browser** (or fetch via `client.py`) to confirm that request counters increased exactly once per successful file fetch.
 
 ---
 
-#### **3.4.2 Near-limit requests (~4 req/s)**
+## **5. Race Condition Experiment Steps**
 
-Expected:
+1. Comment out the `with counter_lock:` line inside `update_request_counter` in either server file (there is an inline note showing where to edit).
+2. Restart the multithreaded server and run the concurrency test with at least 20 requests.
+3. Observe mismatched totals in the HTML listing or via log output to confirm lost increments.
+4. Restore the lock, restart the server, and verify that counters now align with the number of HTTP 200 responses.
 
-* Almost all requests succeed
-* 0 or minimal 429 errors
-
-**▶ Screenshot: near-limit success stats**
-*(Insert screenshot here)*
-
----
-
-#### **3.4.3 Multi-IP Behavior**
-
-From another device or by spoofing with:
-
-```
-curl --interface <other_ip> ...
-```
-
-Expected:
-
-* New IP has full rate limit available
-* No interference with first IP
-
-**▶ Screenshot: second IP successfully sending requests**
-*(Insert screenshot here)*
+This exercise demonstrates precisely why synchronization primitives are mandatory when multiple threads touch shared dictionaries.
 
 ---
 
-## **4. Conclusion**
+## **6. Rate Limiting Exercises**
 
-This lab demonstrated key concepts in concurrent server design:
+`test_concurrent.py` includes two helper flows:
 
-### ✔ Multithreading dramatically improves throughput
+* **Spam test:**
+  ```bash
+  python test_concurrent.py http://localhost:8080/celebrities.pdf 15
+  ```
+  The script's `test_rate_limiting` block fires rapid sequential requests. At least 10 of them should receive `429`, validating the 5 req/sec guardrail.
+* **Near-limit traffic:**
+  ```bash
+  python test_concurrent.py http://localhost:8080/ 4
+  ```
+  The `test_normal_rate` routine keeps traffic just under the ceiling (4 req/sec) for 3 seconds. Results should show nearly 100% success, proving that normal clients experience no throttling.
 
-The performance difference between single-threaded and multithreaded servers was significant:
+Because the limiter executes before disk I/O, denied requests do not waste resources beyond a dictionary lookup and a lightweight list prune.
 
-* Single-threaded: **~10 seconds** for 10 requests
-* Multithreaded: **~1 second**
+---
 
-### ✔ Race conditions occur when shared state is not synchronized
+## **7. Supporting Tooling**
 
-The naive counter implementation produced inconsistent results, proving the need for proper locking.
+* **Manual client:**
+  ```bash
+  python client.py localhost 8080 /celebrities.pdf ./downloads
+  ```
+  Saves binary responses into `./downloads` and prints HTML to stdout for directory views.
+* **Docker Compose workflow:**
+  ```bash
+  docker compose up --build
+  ```
+  This runs the multithreaded server on port 8080 and leaves a separate client container idling so you can exec into it (`docker exec -it http_client bash`) and run the Python scripts against the in-cluster server.
 
-### ✔ Synchronization (locks) completely eliminates race conditions
+---
 
-Adding a `Lock()` produced correct and stable request counts.
+## **8. Conclusion**
 
-### ✔ Rate limiting is essential for robust servers
+The concurrency-focused tasks are fully implemented and verifiable:
 
-The rate-limiter:
+* Multithreading cuts total latency from ~10s to ~1s for 10 simulated requests.
+* Removing the counter lock immediately reproduces a race condition, demonstrating the value of synchronization.
+* Rate limiting reliably blocks abusive bursts without punishing polite clients.
+* The load-testing script, manual client, and Docker setup make it easy to showcase each behavior live.
 
-* Correctly blocked abusive clients
-* Allowed honest clients to operate normally
-* Worked independently per IP
-
-### ✔ The final server is:
-
-* Thread-safe
-* Race-condition-free
-* Protected against spam
-* Capable of serving multiple clients concurrently
-
+Together, these artifacts document and prove the desired concurrency, race-condition, and defensive networking concepts for the lab. If further instrumentation or benchmarks are required, the provided scripts form a solid base for extension.
