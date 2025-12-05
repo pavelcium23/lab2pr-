@@ -8,7 +8,8 @@ RUN pip install --no-cache-dir reportlab Pillow
 # Copy server and client scripts
 COPY server.py .
 COPY client.py .
-COPY setup_content.py .
+COPY singletread.py .
+COPY test_concurrent.py .
 
 # Create content directory
 RUN mkdir -p /app/content
